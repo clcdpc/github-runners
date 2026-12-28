@@ -65,6 +65,47 @@ try {
         $hash = (Get-FileHash -LiteralPath $plan.Config).Hash
         Assert-AccountFailure { Get-RunnerAccountPlan 'local/controller.json' $external } 'cannot relocate'
         Assert-Account ((Get-FileHash -LiteralPath $plan.Config).Hash -eq $hash) 'Rejected storage override changed configuration'
+        # Reproduce the previous protected ACLs on an installed checkout.
+        $record = Join-Path $plan.Data 'account-preparation.json'
+        $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+        $local = Get-RunnerSettings $plan.Config
+        $runtimePaths = @(Get-RunnerRuntimeDirectories $local.Settings)
+        foreach ($path in $runtimePaths) {
+            $directory = [IO.DirectoryInfo]::new($path)
+            $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directory, [Security.AccessControl.AccessControlSections]::Access)
+            $acl.PurgeAccessRules($adminSid)
+            [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+        }
+        $sample = Join-Path $local.Settings.controller.logDirectory 'existing.jsonl'
+        [IO.File]::WriteAllText($sample, 'preserve')
+        Write-RunnerJson $record @{version=1;accountSid=$targetSid.Value;config=$plan.Config}
+        Assert-AccountFailure { Repair-RunnerAccess $plan.Config } 'prepared runner account'
+        Write-RunnerJson $record @{version=1;accountSid=$sid.Value;config='wrong'}
+        Assert-AccountFailure { Initialize-RunnerConfig $plan.Config } 'mismatched account preparation'
+        Assert-Account (-not @((Get-Acl $sample).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object IdentityReference -EQ $adminSid).Count) 'Failed validation changed ACLs'
+        Write-RunnerJson $record @{version=1;accountSid=$sid.Value;config=$plan.Config}
+        Repair-RunnerAccess $plan.Config
+        Repair-RunnerAccess $plan.Config
+        foreach ($path in $runtimePaths + @($child,$sample)) {
+            $grants = @((Get-Acl -LiteralPath $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+            foreach ($principal in @($sid.Value,'S-1-5-18',$adminSid.Value)) {
+                Assert-Account (@($grants | Where-Object {
+                    $_.IdentityReference.Value -eq $principal -and $_.AccessControlType -eq 'Allow' -and
+                    $_.FileSystemRights.HasFlag([Security.AccessControl.FileSystemRights]::FullControl)
+                }).Count -eq 1) "Repair did not grant $principal full control at $path"
+            }
+        }
+        Assert-Account ((Get-Content -LiteralPath $sample -Raw) -eq 'preserve') 'Repair replaced an existing file'
+        # An administrator initializing the installation must preserve the configured SID.
+        & {
+            function Get-RunnerPreparedSid { param($LocalSettings) $targetSid }
+            $seen = [Collections.Generic.List[string]]::new()
+            function Protect-RunnerDirectory { param($Path,$Sid) $seen.Add($Sid.Value) }
+            $null = Initialize-RunnerConfig $plan.Config
+            Assert-Account ($seen.Count -eq 4 -and -not @($seen | Where-Object { $_ -ne $targetSid.Value }).Count) 'Initialization substituted the calling identity'
+        }
+        $null = Initialize-RunnerConfig $plan.Config
+        Remove-Item -LiteralPath $sample,$record
         $markers = @(($plan.Config+'.effective.json'), (Join-Path $plan.Data 'state.json'), (Join-Path $plan.Data 'status.json'), (Join-Path (Split-Path $plan.Data -Parent) 'secrets/github-pat.dpapi'))
         foreach ($marker in $markers) {
             [IO.File]::WriteAllText($marker, '{}')

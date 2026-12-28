@@ -121,18 +121,7 @@ function Add-RunnerLocalGroupMember([string]$GroupSid, [Security.Principal.Secur
 
 function Set-RunnerAccountDirectory([string]$Path, [Security.Principal.SecurityIdentifier]$Sid, [switch]$Repository) {
     $null = Assert-RunnerAccountPath $Path -Repository:$Repository
-    $null = New-Item -ItemType Directory -Path $Path -Force
-    $directory = [IO.DirectoryInfo]::new($Path)
-    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directory, [Security.AccessControl.AccessControlSections]::Access)
-    if (-not $Repository) {
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $null = $acl.RemoveAccessRuleAll($rule) }
-    }
-    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
-    foreach ($identity in @($Sid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
-        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', $inherit, 'None', 'Allow'))
-    }
-    [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+    Protect-RunnerDirectory $Path -Sid $Sid -Repository:$Repository
 }
 
 function Set-RunnerCheckoutOwner([string]$Path, [Security.Principal.SecurityIdentifier]$Sid) {
@@ -142,5 +131,43 @@ function Set-RunnerCheckoutOwner([string]$Path, [Security.Principal.SecurityIden
             & (Join-Path $env:SystemRoot 'System32/icacls.exe') $directory /setowner ('*'+$Sid.Value) /L /Q | Out-Host
             if ($LASTEXITCODE) { throw "Could not set checkout ownership for $directory (icacls exit $LASTEXITCODE)." }
         }
+    }
+}
+
+function Repair-RunnerAccess([string]$Config) {
+    $local = Get-RunnerSettings $Config
+    $sid = Get-RunnerPreparedSid $local
+    if (-not $sid -or $sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) {
+        throw 'Run RepairAccess with -RunnerCredential for the prepared runner account.'
+    }
+    # Only these roots had their administrator grant removed during activation.
+    # Do not take ownership, recurse over VM disks, or touch the checkout ACL.
+    $paths = @(Get-RunnerRuntimeDirectories $local.Settings | Sort-Object -Unique)
+    foreach ($path in $paths) {
+        $null = Assert-RunnerAccountPath $path
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Missing runtime directory: $path" }
+        $acl = Get-Acl -LiteralPath $path
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if (-not $acl.AreAccessRulesProtected -or
+            -not @($rules | Where-Object { $_.IdentityReference -eq $sid -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights.HasFlag([Security.AccessControl.FileSystemRights]::FullControl) }).Count) {
+            throw "Directory is not protected for this runner account: $path"
+        }
+    }
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $grant = [Security.AccessControl.FileSystemAccessRule]::new(
+        $admins, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    foreach ($path in $paths) {
+        $directory = [IO.DirectoryInfo]::new($path)
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directory, [Security.AccessControl.AccessControlSections]::Access)
+        $acl.SetAccessRule($grant)
+        [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+        $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])
+        $matchesGrant = @($rules | Where-Object {
+            $_.IdentityReference -eq $admins -and $_.AccessControlType -eq 'Allow' -and
+            $_.FileSystemRights -eq $grant.FileSystemRights -and $_.InheritanceFlags -eq $grant.InheritanceFlags -and
+            $_.PropagationFlags -eq $grant.PropagationFlags
+        })
+        if ($matchesGrant.Count -ne 1) { throw "Administrator grant did not persist on $path" }
+        Write-Host "Granted local Administrators full control of $path"
     }
 }

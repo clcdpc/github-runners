@@ -30,7 +30,7 @@ controller through it, at `Limited` run level.
 Secrets pass through inherited process pipes, never command-line arguments,
 environment variables, temporary credential files or task definitions. Task
 Scheduler stores the Windows startup credential through its normal credential
-store. The runner's runtime directories keep their account/SYSTEM protection.
+store. The runner, SYSTEM and local Administrators retain full control of runtime directories.
 Neither server nor client RDP policies need changing. Windows still needs to
 permit a credential-backed local process logon and batch logon for the account;
 setup preserves deny policies and reports host-specific failures.
@@ -48,6 +48,50 @@ non-secret `bin/account-setup.json` receipt binds retries to the prepared checko
 configuration, storage root and account SID. Setup refuses another account's
 installation or startup task. Existing activated installations that were not
 created through this setup path are not transferred between accounts.
+
+### Administrator access
+
+Use an elevated PowerShell 7.4+ session in the trusted installation checkout.
+Members of the host's built-in Administrators group can inspect and edit the
+managed files. Keep that group trusted. Runner processes still run with their
+existing account, and the GitHub PAT stays encrypted with CurrentUser DPAPI.
+Do not grant the runner account membership in Administrators.
+
+On an installation prepared with the previous two-principal runtime ACL,
+update the checkout and run the following from the administrator session.
+Substitute the prepared local user. Supply the same `-Config` on every command
+if the installation uses a custom controller file.
+
+```powershell
+$runner = Get-Credential -UserName "$env:COMPUTERNAME\github-runners" -Message 'Runner account'
+.\runners.ps1 RepairAccess -RunnerCredential $runner
+Remove-Variable runner
+.\runners.ps1 Status
+```
+
+Repair uses the account's loaded profile, checks the preparation record and
+validates all four managed directory paths before granting administrators
+inheritable full control. This also covers existing files that inherit their
+parent ACL. It leaves separately protected child ACLs alone. It does not
+take ownership, change the network, start the controller or replace the token.
+If a write fails partway through, correct the reported cause and repeat the
+command. No repair is needed on a new installation.
+
+- Use `Status`, `Jobs`, `Stop` and background `Start` directly from the elevated
+  session. An administrator starting another user's controller uses the installed
+  executable through the matching validated Password task. Foreground startup
+  remains an operation for the controller account. Local job details are available
+  even when the caller cannot decrypt the token for optional GitHub metadata.
+- A script update changes the startup fingerprint. After resolving any host
+  errors, rerun `.\scripts\Setup-RunnerAccount.ps1 -UserName github-runners`
+  to refresh validation and activation. Use this setup path with `-Token` for
+  credential replacement. Never re-encrypt the PAT as the administrator.
+- To use the dedicated account's profile from an elevated session, pass
+  `-RunnerCredential $runner` with a fresh credential as above. Supported commands
+  are `RepairAccess`, `Status`, `Jobs` (including `-Json`), `Validate`, `Setup`, `Start`,
+  `Stop`, `RestartWhenIdle`, `Cleanup` and `CleanupImages`. They retain their normal
+  effects and prerequisites. No password is saved by the management command.
+  Use the administrative setup procedure for activation and task registration.
 
 ### Prepare separately
 
@@ -85,8 +129,8 @@ QEMU through the normal host preparation routines. Checkout access includes the
 write and ACL permissions needed to install tools, build the controller and manage
 VM disk access. The checkout and `.git` directory owners become the runner user
 so Git recognizes the checkout after sign-in. Runtime/configuration directories
-initially allow only that user, SYSTEM and local Administrators; ordinary activation
-then applies the existing user/SYSTEM protection to data, images, logs and secrets.
+grant inheritable full control to that user, SYSTEM and local Administrators.
+Ordinary activation maintains those grants on data, images, logs and secrets.
 
 The script rejects administrator accounts, logon-deny policy conflicts, broad
 directories, linked worktrees/reparse points, and installations with saved PATs,

@@ -94,6 +94,21 @@ function Invoke-RunnerActivation {
             $Info.UserName='';$Info.Domain='';$Info.Password=$null
             [Diagnostics.Process]::Start($Info)
         }
+        & {
+            function Test-RunnerAdministrator { $false }
+            Assert-AccountSetupFailure { Invoke-RunnerAccountCommand $credential Jobs $configPath -Json } 'elevated'
+        }
+        & {
+            function Test-RunnerAdministrator { $true }
+            [IO.File]::WriteAllText((Join-Path $shim 'runners.ps1'),@'
+param($Command,$Config,[switch]$PreparedAccount,[switch]$Json)
+if (-not $PreparedAccount -or -not $Json -or $Command -ne 'Jobs') { exit 4 }
+@{config=$Config} | ConvertTo-Json -Compress
+'@)
+            $jobs = Invoke-RunnerAccountCommand $credential Jobs $configPath -Json | ConvertFrom-Json
+            Assert-AccountSetup ($jobs.config -eq $configPath) 'Management changed configuration or JSON output'
+            Assert-AccountSetupFailure { Invoke-RunnerAccountCommand $credential RepairAccess $configPath } 'failed \(4\)'
+        }
         function Register-RunnerAccountStartup {
             param($Config,$AccountSid,$Credential)
             Assert-AccountSetup ($Config -eq $configPath -and $AccountSid -eq $sid.Value -and $Credential.UserName -eq "$env:COMPUTERNAME\github-runners") 'Startup request lost its parent-selected identity/configuration'

@@ -29,6 +29,21 @@ for storage selection, a dry run and the separate preparation/activation path.
 For a fresh start after preparation in the wrong checkout, use
 [preparation reset](docs/operations.md#reset-unused-preparation).
 
+**Existing dedicated installations** can grant elevated local administrators
+access to data, logs, images and the encrypted token directory without a
+controller restart or interactive runner login. From the installed checkout,
+use elevated PowerShell 7.4+ and the prepared local account's Windows password once.
+
+```powershell
+$runner = Get-Credential -UserName "$env:COMPUTERNAME\github-runners" -Message 'Runner account'
+.\runners.ps1 RepairAccess -RunnerCredential $runner
+Remove-Variable runner
+.\runners.ps1 Status
+```
+
+See [administrator access](docs/operations.md#administrator-access) for upgrades,
+task validation, custom storage and commands that use the runner's profile.
+
 For setup under your current Windows account, run from this checkout.
 First, in elevated PowerShell 7:
 
@@ -104,6 +119,7 @@ Run these as `.\runners.ps1 <command>`:
 | Command | Purpose |
 | --- | --- |
 | `Activate` | Install, update or recover |
+| `RepairAccess` | Restore inherited administrator access on prepared runtime directories |
 | `Status` | Show controller health and capacity |
 | `Jobs` / `Jobs -Json` | Show active jobs |
 | `RestartWhenIdle` | Drain work and restart |

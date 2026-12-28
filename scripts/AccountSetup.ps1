@@ -7,7 +7,7 @@ function Get-RunnerAccountSetupPlan([string]$Config,[string]$StorageRoot,$Accoun
         $plan | Add-Member -NotePropertyName Prepared -NotePropertyValue $false
         return $plan
     }
-    # This non-secret receipt stays outside the account/SYSTEM-only runtime
+    # This non-secret receipt stays outside the protected runtime
     # directories, so an administrator can resume after partial activation.
     $receipt=Read-RunnerJson $receiptPath
     $root=Assert-RunnerAccountPath $script:RunnerRoot -Repository
@@ -36,7 +36,7 @@ function Get-RunnerAccountSetupCredential([string]$UserName,[PSCredential]$Crede
     [PSCredential]::new($name,$Credential.Password)
 }
 
-function New-RunnerAccountSetupProcessInfo([string]$Config,[string]$AccountSid,[PSCredential]$Credential,[switch]$RefreshAuthentication,[switch]$ForceRebuild,[switch]$NoCache) {
+function New-RunnerAccountProcessInfo([PSCredential]$Credential) {
     $info=[Diagnostics.ProcessStartInfo]::new((Get-Command pwsh.exe -ErrorAction Stop).Source)
     $info.UseShellExecute=$false
     $info.CreateNoWindow=$true
@@ -53,11 +53,43 @@ function New-RunnerAccountSetupProcessInfo([string]$Config,[string]$AccountSid,[
     $info.StandardInputEncoding=$encoding
     $info.StandardOutputEncoding=$encoding
     $info.StandardErrorEncoding=$encoding
-    foreach ($argument in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $script:RunnerRoot 'scripts/Invoke-AccountSetup.ps1'),'-Config',$Config,'-AccountSid',$AccountSid)) { $info.ArgumentList.Add($argument) }
-    foreach ($option in @(@('RefreshAuthentication',$RefreshAuthentication),@('ForceRebuild',$ForceRebuild),@('NoCache',$NoCache))) { if ($option[1]) { $info.ArgumentList.Add('-'+$option[0]) } }
     # Do not populate Environment: Windows must construct it from the target
     # user's loaded profile, rather than inheriting the administrator's profile.
     $info
+}
+
+function New-RunnerAccountSetupProcessInfo([string]$Config,[string]$AccountSid,[PSCredential]$Credential,[switch]$RefreshAuthentication,[switch]$ForceRebuild,[switch]$NoCache) {
+    $info = New-RunnerAccountProcessInfo $Credential
+    foreach ($argument in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $script:RunnerRoot 'scripts/Invoke-AccountSetup.ps1'),'-Config',$Config,'-AccountSid',$AccountSid)) { $info.ArgumentList.Add($argument) }
+    foreach ($option in @(@('RefreshAuthentication',$RefreshAuthentication),@('ForceRebuild',$ForceRebuild),@('NoCache',$NoCache))) { if ($option[1]) { $info.ArgumentList.Add('-'+$option[0]) } }
+    $info
+}
+
+function Invoke-RunnerAccountCommand([PSCredential]$Credential, [string]$Command, [string]$Config, [switch]$Json) {
+    if (-not (Test-RunnerAdministrator)) { throw 'Open an elevated PowerShell session for runner account management.' }
+    $info = New-RunnerAccountProcessInfo $Credential
+    $configPath = [IO.Path]::GetFullPath($Config, $script:RunnerRoot)
+    foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $script:RunnerRoot 'runners.ps1'),
+                       '-Command',$Command,'-Config',$configPath,'-PreparedAccount')) {
+        $info.ArgumentList.Add($arg)
+    }
+    if ($Json) { $info.ArgumentList.Add('-Json') }
+    $process = $null
+    try {
+        $process = Start-RunnerAccountSetupProcess $info
+        $process.StandardInput.Close()
+        $errors = $process.StandardError.ReadToEndAsync()
+        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+            if ($Json) { Write-Output $line } else { Write-Host (Protect-RunnerText $line) }
+        }
+        $process.WaitForExit()
+        $message = Protect-RunnerText ($errors.GetAwaiter().GetResult())
+        if ($process.ExitCode) { throw "Runner account command failed ($($process.ExitCode)). $message" }
+        if ($message) { Write-Warning $message }
+    } finally {
+        $info.Password = $null
+        if ($process) { $process.Dispose() }
+    }
 }
 
 function Start-RunnerAccountSetupProcess([Diagnostics.ProcessStartInfo]$Info) { [Diagnostics.Process]::Start($Info) }
