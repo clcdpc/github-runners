@@ -5,13 +5,12 @@ function Get-RunnerAccountSid([string]$Account) {
     ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
-function Get-RunnerStartupFingerprint([string]$Config,[string]$Binary = (Get-RunnerBinary),[string]$ImageID,[ValidateSet('Auto','Password')][string]$Mode='Auto') {
+function Get-RunnerStartupFingerprint([string]$Config,[string]$Binary = (Get-RunnerBinary),[string]$ImageID,[ValidateSet('Auto','Password')][string]$Mode='Auto',[string]$ControllerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
     $localSettings = Get-RunnerSettings $Config
     $settings = $localSettings.Settings
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $ImageID) { $image = Get-RunnerImage $Config -Binary $Binary; if (-not $image) { throw 'Build the runner image before testing startup.' }; $ImageID=$image['Id'] }
     $context = [ordered]@{
-        sid=$identity.User.Value; config=$localSettings.Path; imageId=$ImageID; hyperv=($settings.hyperv | ConvertTo-Json -Compress)
+        sid=$ControllerSid; config=$localSettings.Path; imageId=$ImageID; hyperv=($settings.hyperv | ConvertTo-Json -Compress)
         runtime='Hyper-V'
         startupRunLevel=$settings.controller.startupRunLevel
         data=$settings.controller.dataDirectory; pat=$settings.controller.patFile
@@ -32,7 +31,7 @@ function Get-RunnerStartupFingerprint([string]$Config,[string]$Binary = (Get-Run
     Get-RunnerFingerprint $sources $context
 }
 
-function Get-RunnerStartupValidation([string]$Config,[string]$Binary = (Get-RunnerBinary),[string]$ImageID) {
+function Get-RunnerStartupValidation([string]$Config,[string]$Binary = (Get-RunnerBinary),[string]$ImageID,[string]$ControllerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
     $settings = (Get-RunnerSettings $Config).Settings
     $report = Read-RunnerJson (Join-Path $settings.controller.dataDirectory 'unattended-validation.json')
     if (-not $report -or $report['modes'] -isnot [Collections.IDictionary]) { return $null }
@@ -41,7 +40,7 @@ function Get-RunnerStartupValidation([string]$Config,[string]$Binary = (Get-Runn
     }
     $mode=if ($report['validationMode'] -eq 'Password') { 'Password' } else { 'Auto' }
     if ($mode -eq 'Password' -and ($report['modes']['Password'] -isnot [Collections.IDictionary] -or $report['modes']['Password']['passed'] -isnot [bool])) { return $null }
-    if ($report['fingerprint'] -eq (Get-RunnerStartupFingerprint $Config -Binary $Binary -ImageID $ImageID -Mode $mode)) { return $report }
+    if ($report['fingerprint'] -eq (Get-RunnerStartupFingerprint $Config -Binary $Binary -ImageID $ImageID -Mode $mode -ControllerSid $ControllerSid)) { return $report }
     return $null
 }
 
@@ -100,15 +99,14 @@ function Disable-RunnerStartup([string]$Config) {
     Unregister-ScheduledTask -TaskName 'CLC-Linux-Runners' -Confirm:$false -ErrorAction Stop
 }
 
-function Test-RunnerStartupTask($Task, [string]$Config, [string]$Mode) {
+function Test-RunnerStartupTask($Task, [string]$Config, [string]$Mode,[string]$ControllerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
     if (-not $Task) { return $false }
     $localSettings = Get-RunnerSettings $Config
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $expectedArguments = 'run --quiet --config "{0}"' -f $localSettings.Path
     if ($Task.Description -ne ('CLC Linux Hyper-V runner controller; ' + $localSettings.Path) -or
         @($Task.Actions).Count -ne 1 -or $Task.Actions[0].Execute -ne (Get-RunnerBinary) -or
         $Task.Actions[0].Arguments -cne $expectedArguments -or $Task.Actions[0].WorkingDirectory -ne $script:RunnerRoot -or
-        (Get-RunnerAccountSid $Task.Principal.UserId) -ne $identity.User.Value -or
+        (Get-RunnerAccountSid $Task.Principal.UserId) -ne $ControllerSid -or
         [string]$Task.Principal.LogonType -ne $Mode -or [string]$Task.Principal.RunLevel -ne $localSettings.Settings.controller.startupRunLevel) { return $false }
     $settings = $Task.Settings
     if (-not $settings.Enabled -or [int]$settings.MultipleInstances -ne 2 -or $settings.ExecutionTimeLimit -ne 'PT0S' -or
@@ -116,7 +114,7 @@ function Test-RunnerStartupTask($Task, [string]$Config, [string]$Mode) {
         $settings.DisallowStartIfOnBatteries -or $settings.StopIfGoingOnBatteries -or $settings.RunOnlyIfIdle) { return $false }
     $logon = @($Task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
     $boot = @($Task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' })
-    if ($logon.Count -ne 1 -or -not $logon[0].Enabled -or (Get-RunnerAccountSid $logon[0].UserId) -ne $identity.User.Value) { return $false }
+    if ($logon.Count -ne 1 -or -not $logon[0].Enabled -or (Get-RunnerAccountSid $logon[0].UserId) -ne $ControllerSid) { return $false }
     if ($Mode -in @('S4U','Password')) { return @($Task.Triggers).Count -eq 2 -and $boot.Count -eq 1 -and $boot[0].Enabled }
     return @($Task.Triggers).Count -eq 1
 }

@@ -357,6 +357,7 @@ function Invoke-RunnerActivation {
 }
 function Get-RunnerRuntime { [pscustomobject]@{Alive=$false} }
 function Initialize-RunnerConfig { param($Config) [pscustomobject]@{} }
+function Get-RunnerPreparedSid { param($LocalSettings) return $null }
 function Build-RunnerController { 'fixture.exe' }
 function Start-RunnerController {
     param($Config,[switch]$Foreground)

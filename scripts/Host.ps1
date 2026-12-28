@@ -67,20 +67,17 @@ function Initialize-RunnerNetwork([string]$Config) {
     $path=Join-Path $settings.controller.dataDirectory 'network.json'
     $lock=Enter-RunnerFileLock ($path+'.lock')
     try {
-        $record=Read-RunnerJson $path
-        if ($record) {
-            foreach ($key in @('subnet','gateway','switchName','natName')) { if ($record[$key] -cne $net.$key) { throw 'Saved network differs from configuration. Restore it; this tool never reconfigures an existing network.' } }
+        . (Join-Path $PSScriptRoot 'HyperV.ps1')
+        if (Test-Path -LiteralPath $path) {
+            $record=Read-CLCNetworkRecord $path
+            $switch=Resolve-CLCNetworkSwitch $record $net -Preparing
         } else {
             if (@(Get-VMSwitch | Where-Object Name -EQ $net.switchName).Count -or @(Get-NetNat | Where-Object Name -EQ $net.natName).Count) {
                 throw "Configured switch/NAT name already exists without this installation ownership record at '$path'. If preparation ran from another checkout on this host, restore its matching network.json here and rerun, or preview a fresh start with scripts/Reset-RunnerPreparation.ps1 -WhatIf. See docs/operations.md (Recover preparation started in another checkout). Existing resources were preserved."
             }
             $record=@{ version=1; owner=[guid]::NewGuid().ToString(); subnet=$net.subnet; gateway=$net.gateway; switchName=$net.switchName; natName=$net.natName; switchId=''; phase='intent' }
+            $switch=$null
         }
-        $switch=@(Get-VMSwitch | Where-Object Name -EQ $net.switchName)
-        if ($switch.Count) {
-            if ($switch.Count -ne 1 -or $switch[0].Notes -cne ('clc-runners-network/v1|'+$record.owner) -or $switch[0].SwitchType -ne 'Internal' -or ($record.switchId -and [string]$switch[0].Id -ne $record.switchId)) { throw 'Switch ownership mismatch; no network was changed.' }
-            $switch=$switch[0]
-        } else { $switch=$null }
         $adapter=if ($switch) { @(Get-NetAdapter | Where-Object Name -CEQ "vEthernet ($($net.switchName))") | Select-Object -First 1 } else { $null }
         $nats=@(Get-NetNat)
         foreach ($nat in $nats) {

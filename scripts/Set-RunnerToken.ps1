@@ -3,6 +3,10 @@
 param([string]$Config = 'local/controller.json', [switch]$FromGitHubCLI, [Security.SecureString]$Token)
 . (Join-Path $PSScriptRoot 'Common.ps1')
 $localSettings = Initialize-RunnerConfig $Config
+$preparedSid = Get-RunnerPreparedSid $localSettings
+if ($preparedSid -and $preparedSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) {
+    throw 'Use Setup-RunnerAccount.ps1 -Token under an administrator session to replace the dedicated account token.'
+}
 if ($FromGitHubCLI) {
     $text = & gh.exe auth token
     if ($LASTEXITCODE) { throw 'GitHub CLI has no available credential.' }

@@ -53,16 +53,72 @@ function Get-CLCVM($Record) {
     $vm
 }
 
+function Read-CLCNetworkRecord([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw 'Dedicated network.json is missing. Restore the original record or run PrepareHost for a new installation.' }
+    try { $network = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop }
+    catch { throw "Cannot read network.json at '$Path'. Restore the original record." }
+    if ($network -isnot [Collections.IDictionary] -or $network['version'] -isnot [long] -or $network['version'] -ne 1) {
+        throw 'Invalid network.json or unsupported version.'
+    }
+    $network
+}
+
+# Also used by PrepareHost. Keep the runtime bridge self-contained for the controller snapshot.
+function Resolve-CLCNetworkSwitch($Network, $Settings, [switch]$Preparing) {
+    $phase = $Network['phase']
+    $allowedPhases = if ($Preparing) { 'intent','switch','ready' } else { 'ready' }
+    if ($phase -isnot [string] -or $phase -cnotin $allowedPhases) {
+        throw 'Invalid or incomplete network.json phase. Verify the record and finish PrepareHost before starting runners.'
+    }
+    foreach ($key in @('subnet','gateway','switchName','natName')) {
+        if ($Network[$key] -isnot [string] -or $Network[$key] -cne $Settings.$key) {
+            throw "Saved network.json $key differs from the configured $key. Select the original configuration."
+        }
+    }
+    $owner = [guid]::Empty
+    if ($Network['owner'] -isnot [string] -or
+        -not [guid]::TryParseExact($Network['owner'], 'D', [ref]$owner) -or $owner -eq [guid]::Empty) {
+        throw 'Invalid network.json owner GUID.'
+    }
+    $id = [guid]::Empty
+    $pendingCreation = $phase -ceq 'intent' -and $Network['switchId'] -is [string] -and $Network['switchId'] -ceq ''
+    if (-not $pendingCreation) {
+        if ($Network['switchId'] -isnot [string] -or
+            -not [guid]::TryParseExact($Network['switchId'], 'D', [ref]$id) -or $id -eq [guid]::Empty) {
+            throw 'Invalid network.json switchId GUID.'
+        }
+    }
+
+    $name = $Settings.switchName
+    $inventory = @(Get-VMSwitch -ErrorAction Stop)
+    $named = @($inventory | Where-Object Name -EQ $name)
+    if ($named.Count -gt 1) { throw "Ambiguous switch name '$name'." }
+    if ($pendingCreation) {
+        # Only an unfinished intent may create a switch or recover it by name and exact marker.
+        if (-not $named.Count) { return $null }
+        $candidate = $named[0]
+    } else {
+        $matched = @($inventory | Where-Object Id -EQ $id)
+        if ($matched.Count -gt 1) { throw "Ambiguous switch GUID '$id'." }
+        if (-not $matched.Count) {
+            if ($named.Count) { throw "Switch GUID mismatch for '$name'. Expected $id, found $($named[0].Id)." }
+            throw "Recorded switch '$name' ($id) not found. No replacement will be created."
+        }
+        $candidate = $matched[0]
+    }
+    if ($candidate.Name -cne $name) { throw "Switch name mismatch. Expected '$name', found '$($candidate.Name)'." }
+    if ($candidate.SwitchType -ne 'Internal') { throw "Switch type mismatch for '$name'. Expected Internal, found $($candidate.SwitchType)." }
+    $notes = [string]$candidate.Notes
+    if ($notes -cne ('clc-runners-network/v1|' + $Network.owner)) {
+        if ($phase -cne 'ready') { throw "Interrupted setup requires the original ownership marker in switch '$name' Notes." }
+        if ($notes -match 'clc-runners-network/') { throw "Switch '$name' Notes contain a conflicting or malformed ownership marker." }
+    }
+    $candidate
+}
+
 function Assert-CLCNetwork($Request) {
     $path = Join-Path (Split-Path $Request.root -Parent) 'network.json'
-    if (-not (Test-Path -LiteralPath $path)) { throw 'Dedicated network missing. Run runners.ps1 PrepareHost in elevated PowerShell 7.' }
-    $network = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-    $switch = @(Get-VMSwitch | Where-Object { [string]$_.Id -eq $network.switchId })
-    if ($network.phase -ne 'ready' -or $network.subnet -cne $Request.settings.subnet -or $network.gateway -cne $Request.settings.gateway -or
-        $network.switchName -cne $Request.settings.switchName -or $network.natName -cne $Request.settings.natName -or
-        $switch.Count -ne 1 -or $switch[0].SwitchType -ne 'Internal' -or
-        $switch[0].Notes -cne ('clc-runners-network/v1|' + $network.owner)) { throw 'Dedicated network configuration or ownership changed; run PrepareHost to diagnose.' }
-    $switch[0]
+    Resolve-CLCNetworkSwitch (Read-CLCNetworkRecord $path) $Request.settings
 }
 
 function Get-CLCNetworkPolicy($Request, $Record) {

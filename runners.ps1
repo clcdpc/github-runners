@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position=0, Mandatory)]
-    [ValidateSet('Activate','Install','Validate','PrepareHost','PrepareImage','BuildImage','SetToken','Setup','Start','Stop','RestartWhenIdle','Status','Jobs','Cleanup','CleanupImages','Test','TestHyperV','TestRace','TestUnattended','EnableStartup','DisableStartup','DeleteScaleSet')]
+    [ValidateSet('RepairAccess','Activate','Install','Validate','PrepareHost','PrepareImage','BuildImage','SetToken','Setup','Start','Stop','RestartWhenIdle','Status','Jobs','Cleanup','CleanupImages','Test','TestHyperV','TestRace','TestUnattended','EnableStartup','DisableStartup','DeleteScaleSet')]
     [string]$Command,
     [string]$Config = 'local/controller.json',
     [switch]$Foreground,
@@ -12,6 +12,8 @@ param(
     [switch]$NoStartup,
     [switch]$ForceRebuild,
     [ValidateSet('Auto','S4U','Interactive','Password')][string]$StartupMode = 'Auto',
+    [PSCredential]$RunnerCredential,
+    [Parameter(DontShow)][switch]$PreparedAccount,
     [PSCredential]$StartupCredential,
     [string]$ConfirmName
 )
@@ -24,10 +26,31 @@ param(
 $managementLock = $null
 try {
     if ($Json -and $Command -ne 'Jobs') { throw '-Json is supported only with Jobs.' }
-    if ($Command -in @('Activate','Install','PrepareHost','PrepareImage','BuildImage','SetToken','Setup','Start','Cleanup','CleanupImages','DeleteScaleSet','TestHyperV','TestRace','TestUnattended','EnableStartup','DisableStartup')) {
+    if ($RunnerCredential) {
+        if ($Command -notin @('RepairAccess','Status','Jobs','Validate','Setup','Start','Stop','RestartWhenIdle','Cleanup','CleanupImages') -or
+            @($PSBoundParameters.Keys | Where-Object { $_ -notin @('Command','Config','Json','RunnerCredential') }).Count) {
+            throw 'Unsupported runner account command or option. Use Setup-RunnerAccount.ps1 for activation or token changes.'
+        }
+        . (Join-Path $PSScriptRoot 'scripts/RunnerAccount.ps1')
+        . (Join-Path $PSScriptRoot 'scripts/AccountSetup.ps1')
+        # Only the child takes management.lock. No secrets travel in its arguments.
+        Invoke-RunnerAccountCommand $RunnerCredential $Command $Config -Json:$Json
+        exit 0
+    }
+    if ($Command -in @('RepairAccess','Activate','Install','PrepareHost','PrepareImage','BuildImage','SetToken','Setup','Start','Cleanup','CleanupImages','DeleteScaleSet','TestHyperV','TestRace','TestUnattended','EnableStartup','DisableStartup')) {
         $managementLock = Enter-RunnerFileLock (Join-Path $PSScriptRoot 'bin/management.lock')
     }
+    if ($PreparedAccount) {
+        $preparedSid = Get-RunnerPreparedSid (Get-RunnerSettings $Config)
+        if (-not $preparedSid -or $preparedSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User -or (Test-RunnerAdministrator)) {
+            throw 'The credential must belong to the prepared non-admin runner account.'
+        }
+    }
     switch ($Command) {
+    'RepairAccess' {
+        . (Join-Path $PSScriptRoot 'scripts/RunnerAccount.ps1')
+        Repair-RunnerAccess $Config
+    }
     'Activate' {
         $activationArguments=@{Config=$Config;NoStartup=$NoStartup;ForceRebuild=$ForceRebuild;FromGitHubCLI=$FromGitHubCLI;NoCache=$NoCache;StartupMode=$StartupMode}
         if ($StartupCredential) { $activationArguments['StartupCredential']=$StartupCredential }
@@ -47,7 +70,12 @@ try {
     'Validate' { Test-RunnerInstallation $Config }
     'Setup' { Invoke-RunnerCommand setup $Config }
     'Start' {
-        $null=Initialize-RunnerConfig $Config
+        $localSettings = Initialize-RunnerConfig $Config
+        $owner = Get-RunnerPreparedSid $localSettings
+        if ($owner -and $owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) {
+            Start-RunnerController -Config $Config -ControllerSid $owner.Value -Foreground:$Foreground
+            break
+        }
         if ($Foreground) {
             # Serialize any compilation, then let the controller's own locks
             # protect its lifetime. Activate/Stop must remain usable while a

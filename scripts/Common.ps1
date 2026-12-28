@@ -8,22 +8,58 @@ function Protect-RunnerText([string]$Text) {
     $Text -replace '(?i)(github_pat_[a-z0-9_]+|gh[pousr]_[a-z0-9_]+|Bearer\s+\S+)', '[REDACTED]'
 }
 
-function Protect-RunnerDirectory([string]$Path) {
+function Protect-RunnerDirectory(
+    [string]$Path,
+    [Security.Principal.SecurityIdentifier]$Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User,
+    [switch]$Repository
+) {
     $resolved = [IO.Path]::GetFullPath($Path)
-    if ($resolved.TrimEnd('\') -in @([IO.Path]::GetPathRoot($resolved).TrimEnd('\'), $env:USERPROFILE, $script:RunnerRoot)) {
+    if ($resolved.TrimEnd('\') -in @([IO.Path]::GetPathRoot($resolved).TrimEnd('\'), $env:USERPROFILE) -or
+        (-not $Repository -and $resolved.TrimEnd('\') -eq $script:RunnerRoot)) {
         throw "Refusing to change permissions on a broad directory: $resolved"
     }
     New-Item -ItemType Directory -Path $resolved -Force | Out-Null
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $directoryInfo = [IO.DirectoryInfo]::new($resolved)
-    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directoryInfo, [Security.AccessControl.AccessControlSections]::Access)
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $acl.RemoveAccessRuleAll($rule) }
-    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
-    foreach ($identity in @($sid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', $inherit, 'None', 'Allow'))
+    $directory = [IO.DirectoryInfo]::new($resolved)
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($directory, [Security.AccessControl.AccessControlSections]::Access)
+    # Preserve checkout grants. Runtime roots have an explicit allowlist.
+    if (-not $Repository) {
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $acl.RemoveAccessRuleAll($rule) }
     }
-    [IO.FileSystemAclExtensions]::SetAccessControl($directoryInfo, $acl)
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    foreach ($identity in @($Sid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', $inherit, 'None', 'Allow'))
+    }
+    [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+}
+
+function Get-RunnerPreparedSid($LocalSettings) {
+    $path = Join-Path $LocalSettings.Settings.controller.dataDirectory 'account-preparation.json'
+    $setupPath = Join-Path $script:RunnerRoot 'bin/account-setup.json'
+    $setup = Read-RunnerJson $setupPath
+    if ((Test-Path -LiteralPath $setupPath) -and -not $setup) { throw 'Invalid runner account setup receipt.' }
+    $bound = $setup -and $setup['config'] -eq $LocalSettings.Path
+    if (-not (Test-Path -LiteralPath $path)) {
+        if ($bound) { throw 'Missing runner account preparation record. Check the configured storage before making changes.' }
+        return
+    }
+    $record = Read-RunnerJson $path
+    if (-not $record -or $record['version'] -ne 1 -or $record['config'] -ne $LocalSettings.Path -or
+        $record['accountSid'] -notmatch '^S-1-5-21-\d+-\d+-\d+-\d+$') {
+        throw "Invalid or mismatched account preparation record: $path"
+    }
+    if ($bound -and ($setup['version'] -ne 1 -or $setup['root'] -ne $script:RunnerRoot -or
+        $setup['storageRoot'] -ne $LocalSettings.Settings.storageRoot -or $setup['accountSid'] -ne $record['accountSid'])) {
+        throw 'Runner account setup and preparation receipts disagree.'
+    }
+    [Security.Principal.SecurityIdentifier]::new($record['accountSid'])
+}
+
+function Get-RunnerRuntimeDirectories($Settings) {
+    $Settings.controller.dataDirectory
+    $Settings.controller.logDirectory
+    Split-Path $Settings.controller.patFile -Parent
+    $Settings.hyperv.imageDirectory
 }
 
 function Get-RunnerSettings([string]$Config,[switch]$EffectiveFallback) {
@@ -73,8 +109,11 @@ function Initialize-RunnerConfig([string]$Config) {
     }
     Update-RunnerConfig $fullPath
     $localSettings = Get-RunnerSettings $fullPath
-    foreach ($directory in @($localSettings.Settings.controller.dataDirectory, $localSettings.Settings.controller.logDirectory, (Split-Path $localSettings.Settings.controller.patFile -Parent))) { Protect-RunnerDirectory $directory }
-    Protect-RunnerDirectory $localSettings.Settings.hyperv.imageDirectory
+    $sid = Get-RunnerPreparedSid $localSettings
+    if (-not $sid) { $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User }
+    foreach ($directory in (Get-RunnerRuntimeDirectories $localSettings.Settings)) {
+        Protect-RunnerDirectory $directory -Sid $sid
+    }
     $localSettings
 }
 
@@ -339,11 +378,17 @@ function Get-RunnerScaleLockPath([string]$Config) {
 
 function Enter-RunnerScopeLock([string]$Config) { Enter-RunnerFileLock (Get-RunnerScaleLockPath $Config) }
 
-function Start-RunnerController([string]$Config, [switch]$Foreground, [switch]$Installed) {
+function Start-RunnerController([string]$Config, [switch]$Foreground, [switch]$Installed, [string]$ControllerSid) {
     $localSettings = Get-RunnerSettings $Config
     $runtime = Get-RunnerRuntime $Config
     if ($runtime.Alive) { Write-Host "Controller already running (PID $($runtime.Status['pid']), $($runtime.Status['status']))."; return }
-    $binary = if ($Installed) { Get-RunnerBinary } else { Build-RunnerController }
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (-not $ControllerSid) { $ControllerSid = $currentSid }
+    $asAdmin = $ControllerSid -ne $currentSid
+    if ($asAdmin -and ($Foreground -or -not (Test-RunnerAdministrator))) {
+        throw 'Use an elevated session and the registered background task for a dedicated runner.'
+    }
+    $binary = if ($Installed -or $asAdmin) { Get-RunnerBinary } else { Build-RunnerController }
     if ($Foreground) {
         & $binary run --config $localSettings.Path
         if ($LASTEXITCODE) { throw 'Controller stopped with an error.' }
@@ -352,15 +397,19 @@ function Start-RunnerController([string]$Config, [switch]$Foreground, [switch]$I
     if (Get-Command Get-RunnerStartupTask -CommandType Function -ErrorAction SilentlyContinue) {
         $startupTask=Get-RunnerStartupTask
         if ($startupTask -and [string]$startupTask.Principal.LogonType -eq 'Password') {
-            if (-not (Test-RunnerStartupTask $startupTask $Config Password)) { throw 'Password startup task ownership/settings differ; repair with EnableStartup -StartupMode Password.' }
-            $validation=Get-RunnerStartupValidation $Config -Binary $binary
-            if (-not $validation -or $validation['validationMode'] -ne 'Password' -or -not $validation.modes.Password.passed) { throw 'Noninteractive startup validation is stale. Run TestUnattended -StartupMode Password, then EnableStartup -StartupMode Password.' }
+            if (-not (Test-RunnerStartupTask $startupTask $Config Password -ControllerSid $ControllerSid)) { throw 'Password startup task ownership/settings differ; repair with EnableStartup -StartupMode Password.' }
+            $validation=Get-RunnerStartupValidation $Config -Binary $binary -ControllerSid $ControllerSid
+            if (-not $validation -or $validation['validationMode'] -ne 'Password' -or -not $validation.modes.Password.passed) {
+                if ($asAdmin) { throw 'Startup validation is stale. Rerun Setup-RunnerAccount.ps1 for the dedicated account.' }
+                throw 'Noninteractive startup validation is stale. Run TestUnattended -StartupMode Password, then EnableStartup -StartupMode Password.'
+            }
             Start-ScheduledTask -TaskName 'CLC-Linux-Runners' -ErrorAction Stop
             $null=Wait-RunnerHealthy $Config -TimeoutSeconds 120 -StartupGraceSeconds 15
             Write-Host 'Controller started through its Password task; no interactive sign-in session is required.'
             return
         }
     }
+    if ($asAdmin) { throw 'Expected a Password startup task for the prepared runner. Rerun Setup-RunnerAccount.ps1.' }
     # Check the same lock as the controller. The controller acquires it itself
     # after launch too, fencing scheduled tasks and non-script invocations.
     $lock = Enter-RunnerFileLock (Join-Path $localSettings.Settings.controller.dataDirectory 'controller.lock')

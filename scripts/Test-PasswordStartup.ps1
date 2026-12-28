@@ -64,6 +64,7 @@ try {
         function Get-CimInstance { param($ClassName) [pscustomobject]@{LastBootUpTime=$script:simulatedBoot} }
         function Get-ItemProperty { [CmdletBinding()]param($LiteralPath,$Name) [pscustomobject]@{MachineGuid=$script:simulatedMachine} }
         $passwordBefore=Get-RunnerStartupFingerprint $configPath -Binary $binary -ImageID fixture -Mode Password
+        Assert-Password ($passwordBefore -ne (Get-RunnerStartupFingerprint $configPath -Binary $binary -ImageID fixture -Mode Password -ControllerSid 'S-1-5-21-101-102-103-1001')) 'Startup fingerprint ignored the selected controller SID'
         $interactiveBefore=Get-RunnerStartupFingerprint $configPath -Binary $binary -ImageID fixture
         $script:simulatedSession=0;$script:simulatedBoot=$script:simulatedBoot.AddDays(1)
         Assert-Password ($passwordBefore -eq (Get-RunnerStartupFingerprint $configPath -Binary $binary -ImageID fixture -Mode Password)) 'Password validation depended on interactive session or current boot'
@@ -170,6 +171,29 @@ try {
         function Start-Process { throw 'Password mode fell back to an interactive-session process' }
         Start-RunnerController $configPath -Installed *> $null
         Assert-Password ($script:passwordStarts -eq 1) 'Controller did not start via its noninteractive Scheduler task'
+        & {
+            $dedicated = 'S-1-5-21-101-102-103-1001'
+            function Test-RunnerAdministrator { $true }
+            function Build-RunnerController { throw 'Admin startup must use the installed controller' }
+            function Get-RunnerStartupFingerprint {
+                param($Config,$Binary,$ImageID,$Mode,$ControllerSid)
+                Assert-Password ($ControllerSid -eq $dedicated) 'Validation used the administrator SID'
+                $script:passwordFingerprint
+            }
+            Assert-PasswordFailure { Start-RunnerController $configPath -ControllerSid $dedicated } 'ownership/settings'
+            $script:startupTask.Principal.UserId=$dedicated
+            Assert-PasswordFailure { Start-RunnerController $configPath -ControllerSid $dedicated } 'ownership/settings'
+            $trigger=$script:startupTask.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }
+            $trigger.UserId=$dedicated
+            try {
+                Assert-PasswordFailure { Start-RunnerController $configPath -ControllerSid $dedicated -Foreground } 'background task'
+                Start-RunnerController $configPath -ControllerSid $dedicated *> $null
+                Assert-Password ($script:passwordStarts -eq 2) 'Administrator did not start the matching dedicated task'
+            } finally {
+                $script:startupTask.Principal.UserId=$identity.Name
+                $trigger.UserId=$identity.Name
+            }
+        }
         $script:passwordStartError=$true
         Assert-PasswordFailure { Start-RunnerController $configPath -Installed } 'task start failure'
         $script:passwordStartError=$false;$script:passwordFingerprint='stale-probe'

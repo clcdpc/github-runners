@@ -13,9 +13,16 @@ try {
     Protect-RunnerDirectory $scratch
     $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($scratch), [Security.AccessControl.AccessControlSections]::Access)
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-    if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 2) { throw 'Repeated directory protection did not preserve the intended ACL.' }
-    $expected = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18')
-    foreach ($rule in $rules) { if ($rule.IdentityReference.Value -notin $expected) { throw 'Unexpected principal can access runner data.' } }
+    if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 3) { throw 'Repeated directory protection did not preserve the intended ACL.' }
+    $expected = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+    foreach ($principal in $expected) {
+        $match = @($rules | Where-Object { $_.IdentityReference.Value -eq $principal })
+        if ($match.Count -ne 1 -or $match[0].AccessControlType -ne 'Allow' -or
+            -not $match[0].FileSystemRights.HasFlag([Security.AccessControl.FileSystemRights]::FullControl) -or
+            $match[0].InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit') {
+            throw "Missing inheritable FullControl for $principal."
+        }
+    }
     $example = Join-Path $script:RunnerRoot 'config/controller.example.json'
     $configFile = Join-Path $scratch 'controller.json'
     Copy-Item -LiteralPath $example -Destination $configFile
