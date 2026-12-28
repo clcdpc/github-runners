@@ -152,7 +152,7 @@ try {
         Assert-HV ($netCreates -eq 3 -and $restored.owner -ceq $first.owner -and $restored.switchId -ceq $first.switchId -and $restored.phase -eq 'ready') 'Restoring ownership metadata did not reuse the original network'
         Assert-HV ((Get-FileHash -LiteralPath $sourceRecord).Hash -eq $sourceHash) 'Recovery changed the original checkout ownership record'
         $restored.switchId=[guid]::NewGuid().ToString(); Write-RunnerJson $targetRecord $restored
-        Assert-HVFailure { Initialize-RunnerNetwork $newConfig } 'ownership mismatch'
+        Assert-HVFailure { Initialize-RunnerNetwork $newConfig } 'switch GUID mismatch'
         Assert-HV ($netCreates -eq 3) 'An unrelated restored switch identity changed the network'
 
         $script:ipFailure='denied'
@@ -163,8 +163,8 @@ try {
         Assert-HVFailure { Initialize-RunnerNetwork $config } 'existing NAT'
         Assert-HV ($netCreates -eq 3) 'Foreign NAT was modified'
         $script:nats=@([pscustomobject]@{Name='CLC-Runners';InternalIPInterfaceAddressPrefix='192.168.231.0/24'})
-        $script:switches[0].Notes='foreign owner'
-        Assert-HVFailure { Initialize-RunnerNetwork $config } 'ownership mismatch'
+        $script:switches[0].Notes='clc-runners-network/v1|'+[guid]::NewGuid().ToString()
+        Assert-HVFailure { Initialize-RunnerNetwork $config } 'ownership marker'
         Assert-HV ($netCreates -eq 3) 'Foreign switch was modified'
         $script:switches[0].Notes='clc-runners-network/v1|'+$first.owner
         $script:routes=@([pscustomobject]@{DestinationPrefix='192.168.0.0/16';InterfaceIndex=11})

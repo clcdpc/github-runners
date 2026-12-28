@@ -13,6 +13,98 @@ function Assert-NetworkFailure([scriptblock]$Action, [string]$Pattern) {
 }
 
 & {
+    . (Join-Path $PSScriptRoot 'Common.ps1')
+    . (Join-Path $PSScriptRoot 'Host.ps1')
+    . (Join-Path $PSScriptRoot 'PreparationReset.ps1')
+    $dataDir=[IO.Directory]::CreateTempSubdirectory().FullName
+    $jsonPath=Join-Path $dataDir 'network.json'
+    $configNet=@{ subnet='192.168.231.0/24'; gateway='192.168.231.1'; switchName='CLC-Runners'; natName='CLC-Runners' }
+    $request=@{ root=(Join-Path $dataDir 'vms'); settings=$configNet; records=@() }
+    $live=[pscustomobject]@{ Id=[guid]::NewGuid(); Name=$configNet.switchName; SwitchType='Internal'; Notes='' }
+    $inventory=@($live)
+    $saved=$configNet + @{ version=1; owner=[guid]::NewGuid().ToString(); phase='ready'; switchId=[string]$live.Id }
+    $marker='clc-runners-network/v1|'+$saved.owner
+    function Import-Module { param($Name,$ErrorAction) }
+    function Get-VM {}
+    function Get-VMSwitch { $inventory }
+    function Get-RunnerSettings { @{ Settings=@{ hyperv=$configNet; controller=@{ dataDirectory=$dataDir } } } }
+    function Get-RunnerAccountPlan { @{ Settings=@{ hyperv=$configNet }; Data=$dataDir } }
+    function Get-Process {}
+    function Get-NetAdapter { [pscustomobject]@{ Name='vEthernet (CLC-Runners)'; ifIndex=4 } }
+    function Get-NetRoute {}
+    function Get-NetIPAddress { [pscustomobject]@{ IPAddress=$configNet.gateway; PrefixLength=24 } }
+    function Get-NetNat { [pscustomobject]@{ Name=$configNet.natName; InternalIPInterfaceAddressPrefix=$configNet.subnet } }
+    function New-VMSwitch { throw 'Unexpected switch creation' }
+    function Set-VMSwitch { throw 'Unexpected Notes change' }
+    function New-NetNat { throw 'Unexpected NAT creation' }
+    function New-NetIPAddress { throw 'Unexpected gateway creation' }
+    function Assert-RejectedSwitch($Pattern) {
+        Assert-NetworkFailure { Invoke-CLCHyperV $request Check } $Pattern
+        Assert-NetworkFailure { Initialize-RunnerNetwork fixture } $Pattern
+    }
+
+    try {
+        Assert-NetworkFailure { Invoke-CLCHyperV $request Check } 'network.json'
+        Assert-NetworkFailure { Initialize-RunnerNetwork fixture } 'without this installation ownership record'
+        Write-RunnerJson $jsonPath $saved
+        $hash=(Get-FileHash $jsonPath).Hash
+        foreach ($notes in @('', $null, '   ', 'CI network', $marker)) {
+            $live.Notes=$notes
+            Assert-Network (Invoke-CLCHyperV $request Check).ready 'Ready switch rejected during startup'
+        }
+        Assert-Network ((Get-FileHash $jsonPath).Hash -eq $hash) 'Startup rewrote the network record'
+        $live.Notes=''
+        Initialize-RunnerNetwork fixture *> $null
+        Assert-Network ($live.Notes -ceq '' -and (Read-RunnerJson $jsonPath).switchId -eq $saved.switchId) 'Preparation changed switch identity'
+        Assert-NetworkFailure { Get-RunnerPreparationResetPlan fixture '' } 'not a marked runner'
+        $live.Notes='clc-runners-network/v1|'+[guid]::NewGuid()
+        Assert-RejectedSwitch 'ownership marker'
+        $live.Notes='clc-runners-network/v1|broken'
+        Assert-RejectedSwitch 'ownership marker'
+        $live.Notes=$marker
+        $live.Name='renamed'
+        Assert-RejectedSwitch 'switch name'
+        $live.Name=$saved.switchName
+        $live.SwitchType='External'
+        Assert-RejectedSwitch 'switch type'
+        $live.SwitchType='Internal'
+        $other=[pscustomobject]@{ Id=[guid]::NewGuid(); Name=$live.Name; SwitchType='Internal'; Notes=$marker }
+        $inventory=@($other)
+        Assert-RejectedSwitch 'switch GUID'
+        $inventory=@($other,$live)
+        Assert-RejectedSwitch 'ambiguous'
+        $inventory=@()
+        Assert-RejectedSwitch 'switch .*not found'
+        $inventory=@($live)
+        foreach ($key in @('subnet','gateway','switchName','natName','switchId','owner','phase','version')) {
+            $bad=$saved.Clone()
+            $bad[$key]='invalid'
+            Write-RunnerJson $jsonPath $bad
+            Assert-RejectedSwitch $key
+        }
+        $bad=$saved.Clone()
+        $bad.Remove('switchId')
+        Write-RunnerJson $jsonPath $bad
+        Assert-RejectedSwitch 'switchId'
+        Set-Content $jsonPath '{'
+        Assert-RejectedSwitch 'network.json'
+        foreach ($phase in @('intent','switch')) {
+            $pending=$saved.Clone()
+            $pending.phase=$phase
+            if ($phase -eq 'intent') { $pending.switchId='' }
+            Write-RunnerJson $jsonPath $pending
+            $live.Notes=''
+            Assert-NetworkFailure { Initialize-RunnerNetwork fixture } 'ownership marker'
+            $live.Notes=$marker
+            Assert-NetworkFailure { Invoke-CLCHyperV $request Check } 'phase'
+            Initialize-RunnerNetwork fixture *> $null
+            $completed=Read-RunnerJson $jsonPath
+            Assert-Network ($completed.phase -eq 'ready' -and $completed.switchId -eq $saved.switchId) 'Marked setup recovery failed'
+        }
+    } finally { Remove-Item -LiteralPath $dataDir -Recurse -Force }
+}
+
+& {
     $switchID=[guid]::NewGuid()
     $record=@{ ip='192.168.231.10'; mac='00155DA8E70A'; directory='C:\owned\runner' }
     $request=@{ settings=@{ gateway='192.168.231.1' }; records=@($record) }
@@ -193,4 +285,4 @@ function Assert-NetworkFailure([scriptblock]$Action, [string]$Pattern) {
     Assert-Network ((Get-NetworkDecision Outbound '10.88.0.1' TCP 45000 443) -eq 'Deny') 'Configured controller received a blanket exception'
     Assert-Network ((Get-NetworkDecision Outbound '8.8.8.8' UDP 45000 53) -eq 'Allow') 'Custom-subnet public DNS blocked'
 }
-Write-Host "Network policy: $networkAssertions packet, SSH session, adapter scope and fail-closed boot assertions passed (mocked Hyper-V)."
+Write-Host "Network policy: $networkAssertions switch identity, packet, SSH session, adapter scope and fail-closed boot assertions passed (mocked Hyper-V)."

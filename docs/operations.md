@@ -161,6 +161,21 @@ The [startup probe](#unattended-boot-startup) verifies the target user's actual
 noninteractive Hyper-V and DPAPI access. Machine-specific ACL or managed-policy
 restrictions may still need their exact reported errors resolved.
 
+### Verify the dedicated switch
+
+For a ready network, startup and `PrepareHost` compare the subnet, gateway,
+switch name and NAT name in `network.json` with the active configuration. The
+saved switch GUID must identify a single internal Hyper-V switch with the exact
+configured name. A replacement switch with the same name fails this check.
+`PrepareHost` also checks the live adapter, IP configuration, routes and NAT.
+
+Blank Notes and ordinary administrator comments are fine on a ready switch.
+A conflicting or malformed `clc-runners-network/` marker stops validation.
+Neither command rewrites Notes. If setup stopped before the record reached
+`ready`, resuming with an existing switch requires the exact original marker.
+Reset also requires a marked switch before removing it. Investigate any
+conflict using the original record and the live switch GUID before making changes.
+
 ### Recover preparation started in another checkout
 
 The switch and NAT belong to the Windows host, while their ownership record is
@@ -187,11 +202,10 @@ New-Item -ItemType Directory -Path $newData -Force | Out-Null
 For custom storage/configuration, use the actual source and target data directories
 and supply the same `-Config` and `-StorageRoot` options as the intended preparation
 command. The copy fails if the destination record already exists; inspect that
-record before proceeding. Preparation validates the saved switch GUID, ownership
-notes, names, subnet and gateway before reusing the network, and writes a new
-account-preparation receipt for the intended configuration. Keep using the intended
-checkout after recovery; running two controllers on this network can allocate
-duplicate guest addresses.
+record before proceeding. Preparation [verifies the dedicated switch](#verify-the-dedicated-switch)
+before reusing the network and writes a new account-preparation receipt for the
+intended configuration. Keep using that checkout after recovery. Running two
+controllers on this network can allocate duplicate guest addresses.
 
 To reuse the original network when its record is missing, recover the record from
 a backup. To discard unused preparation and start again, use the reset below. If
